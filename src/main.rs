@@ -23,7 +23,7 @@ mod tracker;
 mod tracker_udp;
 
 use crate::cli::Cli;
-use crate::engine::DownloadEngine;
+use crate::engine::{DownloadEngine, check_job_state, until_paused_or_cancelled};
 use crate::events::{EventBroker, EventType};
 use crate::http::{HttpFetcher, Metadata, content_length_from_headers};
 use crate::job::{ErrorCategory, JobManifest, JobPrivateData, JobRegistry, JobState, com_registro};
@@ -508,12 +508,13 @@ async fn execute_download_inner(
             if rede_protegida {
                 rede::validar_url(url, true)?;
             }
-            let metadata = fetcher.get_metadata(url).await?;
+            let metadata =
+                until_paused_or_cancelled(directory, job_id, fetcher.get_metadata(url)).await?;
             let size = metadata.content_length;
 
             if !metadata.length_known || size == 0 {
                 let job_rate_limiter = RateLimiter::new(args.limit_rate);
-                return baixar_em_fluxo(
+                let transfer = baixar_em_fluxo(
                     &fetcher,
                     url,
                     output_path,
@@ -523,8 +524,8 @@ async fn execute_download_inner(
                     job_id,
                     &event_broker,
                     expected_sha256.as_deref(),
-                )
-                .await;
+                );
+                return until_paused_or_cancelled(directory, job_id, transfer).await;
             }
 
             let connections =
@@ -659,19 +660,7 @@ async fn baixar_em_fluxo(
     expected_sha256: Option<&str>,
 ) -> Result<()> {
     const MIB: u64 = 1024 * 1024;
-    let conferir_estado = || {
-        if let Ok(registry) = JobRegistry::load(directory)
-            && let Some(record) = registry.get(job_id)
-        {
-            match record.state {
-                JobState::Paused => return Err(anyhow!("Job was paused")),
-                JobState::Cancelled => return Err(anyhow!("Job was cancelled")),
-                _ => {}
-            }
-        }
-        Ok(())
-    };
-    conferir_estado()?;
+    check_job_state(directory, job_id)?;
 
     let part_path = path_with_suffix(output_path, ".part");
     let ranges_path = path_with_suffix(output_path, ".part.ranges");
@@ -708,11 +697,11 @@ async fn baixar_em_fluxo(
             bytes_downloaded += len;
             emitir_progresso(bytes_downloaded);
             if bytes_downloaded.is_multiple_of(MIB) {
-                conferir_estado()?;
+                check_job_state(directory, job_id)?;
             }
         }
     }
-    conferir_estado()?;
+    check_job_state(directory, job_id)?;
     if let Some(expected_length) = expected_length
         && bytes_downloaded != expected_length
     {

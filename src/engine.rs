@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep};
 
+/// How often a running transfer re-reads its job state.
+const STATE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 pub struct DownloadEngine {
     fetcher: Arc<HttpFetcher>,
     storage: Arc<ChunkStorage>,
@@ -89,7 +92,7 @@ impl DownloadEngine {
 
         let downloaded = Arc::new(AtomicU64::new(completed_bytes));
         let queue = Arc::new(Mutex::new(queue));
-        let mut join_set = JoinSet::new();
+        let mut join_set: JoinSet<Result<()>> = JoinSet::new();
 
         for _ in 0..self.connections {
             let fetcher = Arc::clone(&self.fetcher);
@@ -114,17 +117,7 @@ impl DownloadEngine {
                         break;
                     };
 
-                    // Check if paused or cancelled
-                    if let Ok(registry) = JobRegistry::load(&directory)
-                        && let Some(record) = registry.get(&job_id)
-                    {
-                        if record.state == JobState::Paused {
-                            return Err(anyhow!("Job was paused"));
-                        }
-                        if record.state == JobState::Cancelled {
-                            return Err(anyhow!("Job was cancelled"));
-                        }
-                    }
+                    check_job_state(&directory, &job_id)?;
 
                     download_piece(
                         &fetcher,
@@ -150,22 +143,20 @@ impl DownloadEngine {
             });
         }
 
-        // Wait for all chunk tasks to complete
-        while let Some(res) = join_set.join_next().await {
-            match res {
-                Ok(Ok(())) => continue,
-                Ok(Err(e)) => {
-                    join_set.abort_all();
-                    return Err(e);
-                }
-                Err(e) => {
-                    join_set.abort_all();
-                    return Err(anyhow!("Task failed: {}", e));
-                }
+        // A worker only looks at the job state between pieces, and without ranges
+        // the whole file is one piece. So the state is also watched from here.
+        let outcome = until_paused_or_cancelled(&self.directory, &self.job_id, async {
+            while let Some(res) = join_set.join_next().await {
+                res.map_err(|e| anyhow!("Task failed: {}", e))??;
             }
-        }
+            Ok(())
+        })
+        .await;
 
-        Ok(())
+        // Abort what is still running and wait for it to end: the caller may delete
+        // the partial files next, and no worker may write to them after that.
+        join_set.shutdown().await;
+        outcome
     }
 
     fn pieces(&self) -> Vec<(u64, u64)> {
@@ -179,6 +170,37 @@ impl DownloadEngine {
         };
 
         build_ranges(self.total_size, piece_size)
+    }
+}
+
+/// Fails if the job was paused or cancelled. `main.rs` matches on these messages.
+pub fn check_job_state(directory: &Path, job_id: &str) -> Result<()> {
+    if let Ok(registry) = JobRegistry::load(directory)
+        && let Some(record) = registry.get(job_id)
+    {
+        match record.state {
+            JobState::Paused => return Err(anyhow!("Job was paused")),
+            JobState::Cancelled => return Err(anyhow!("Job was cancelled")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Runs `transfer` and drops it once the job is paused or cancelled, even while
+/// the server is slow, silent or has not answered yet.
+pub async fn until_paused_or_cancelled<T>(
+    directory: &Path,
+    job_id: &str,
+    transfer: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut transfer = std::pin::pin!(transfer);
+    let mut state_check = tokio::time::interval(STATE_CHECK_INTERVAL);
+    loop {
+        tokio::select! {
+            result = &mut transfer => return result,
+            _ = state_check.tick() => check_job_state(directory, job_id)?,
+        }
     }
 }
 

@@ -4,8 +4,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1296,5 +1297,389 @@ fn test_controls_and_rate_limits() {
     // Since we used remove-partial, the partial file should be gone
     assert!(!with_suffix(&output3, ".part").exists());
 
+    let _ = fs::remove_dir_all(temp);
+}
+
+// Pause and cancel while a transfer is running. Each server below keeps the
+// download busy or stuck, so only the job state can end it.
+
+const HANG_SIZE: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hang {
+    /// No ranges. The body drips at about 20 KiB/s.
+    Slow,
+    /// No ranges. 16 KiB of the body, then silence.
+    Silent,
+    /// No ranges. Every download request is closed without an answer.
+    Down,
+    /// No Content-Length. 16 KiB of the body, then silence.
+    UnknownSize,
+    /// The first request is read and never answered.
+    NoAnswer,
+    /// Ranges work. Pieces in the second half send half their bytes and go
+    /// silent until `release` is set.
+    SecondHalf,
+}
+
+struct HangServer {
+    addr: SocketAddr,
+    /// One message each time a request reaches its hanging point.
+    hanging: mpsc::Receiver<()>,
+    release: Arc<AtomicBool>,
+}
+
+impl HangServer {
+    fn spawn(hang: Hang) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (reached, hanging) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let data = Arc::new(hang_data());
+        let flag = Arc::clone(&release);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (data, reached, flag) = (Arc::clone(&data), reached.clone(), Arc::clone(&flag));
+                thread::spawn(move || serve_hanging(stream, &data, hang, &reached, &flag));
+            }
+        });
+        Self {
+            addr,
+            hanging,
+            release,
+        }
+    }
+
+    fn wait_for_hanging_requests(&self, count: usize) {
+        for _ in 0..count {
+            self.hanging
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the download did not reach the hanging point");
+        }
+    }
+}
+
+fn hang_data() -> Vec<u8> {
+    (0..HANG_SIZE).map(|i| (i % 251) as u8).collect()
+}
+
+fn serve_hanging(
+    mut stream: TcpStream,
+    data: &[u8],
+    hang: Hang,
+    reached: &mpsc::Sender<()>,
+    release: &AtomicBool,
+) {
+    let request = read_request(&mut stream);
+    if request.is_empty() {
+        return;
+    }
+    if hang == Hang::NoAnswer {
+        let _ = reached.send(());
+        return wait_for_close(&mut stream);
+    }
+
+    let range = request
+        .lines()
+        .find_map(|line| header_value(line, "range")?.strip_prefix("bytes="))
+        .and_then(|value| value.split_once('-'))
+        .map(|(start, end)| {
+            (
+                start.parse::<usize>().unwrap(),
+                end.parse::<usize>().unwrap(),
+            )
+        });
+    let ranged = hang == Hang::SecondHalf;
+    let head = |status: &str, length: Option<usize>, content_range: Option<String>| {
+        let mut head = format!("HTTP/1.1 {status}\r\nETag: \"hang\"\r\nConnection: close\r\n");
+        if let Some(length) = length {
+            head.push_str(&format!("Content-Length: {length}\r\n"));
+        }
+        if let Some(content_range) = content_range {
+            head.push_str(&format!("Content-Range: {content_range}\r\n"));
+        }
+        head.push_str("\r\n");
+        head
+    };
+    let size = (hang != Hang::UnknownSize).then_some(data.len());
+
+    if request.starts_with("HEAD ") {
+        let _ = stream.write_all(head("200 OK", size, None).as_bytes());
+        return;
+    }
+
+    // The size probe asks for a single byte.
+    if range == Some((0, 0)) {
+        let reply = if ranged {
+            let content_range = format!("bytes 0-0/{}", data.len());
+            head("206 Partial Content", Some(1), Some(content_range)) + "\0"
+        } else {
+            head("200 OK", Some(0), None)
+        };
+        let _ = stream.write_all(reply.as_bytes());
+        return;
+    }
+
+    match hang {
+        Hang::Slow => {
+            let _ = stream.write_all(head("200 OK", size, None).as_bytes());
+            let _ = stream.write_all(&data[..1024]);
+            let _ = reached.send(());
+            for chunk in data[1024..].chunks(1024) {
+                thread::sleep(Duration::from_millis(50));
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+            }
+        }
+        Hang::Silent | Hang::UnknownSize => {
+            let _ = stream.write_all(head("200 OK", size, None).as_bytes());
+            let _ = stream.write_all(&data[..16 * 1024]);
+            let _ = reached.send(());
+            wait_for_close(&mut stream);
+        }
+        Hang::Down => {
+            let _ = reached.send(());
+        }
+        Hang::SecondHalf => {
+            let (start, end) = range.expect("a ranged download asks for a range");
+            let content_range = format!("bytes {start}-{end}/{}", data.len());
+            let body = &data[start..=end];
+            let reply = head("206 Partial Content", Some(body.len()), Some(content_range));
+            let _ = stream.write_all(reply.as_bytes());
+            if start < data.len() / 2 || release.load(Ordering::SeqCst) {
+                let _ = stream.write_all(body);
+            } else {
+                let _ = stream.write_all(&body[..body.len() / 2]);
+                let _ = reached.send(());
+                wait_for_close(&mut stream);
+            }
+        }
+        Hang::NoAnswer => unreachable!("handled above"),
+    }
+}
+
+fn wait_for_close(stream: &mut TcpStream) {
+    let mut byte = [0; 1];
+    while matches!(stream.read(&mut byte), Ok(read) if read > 0) {}
+}
+
+/// Starts a download that stores its job in `temp/jobs` and its log in `temp/log`.
+fn start_download(temp: &Path, server: &HangServer, extra: &[&str]) -> Child {
+    let log = fs::File::create(temp.join("log")).unwrap();
+    Command::new(chorus_bin())
+        .arg("--job-dir")
+        .arg(temp.join("jobs"))
+        .arg("-o")
+        .arg(temp.join("download.bin"))
+        .args(extra)
+        .arg(format!("http://{}/file.bin", server.addr))
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .unwrap()
+}
+
+/// The only job in `temp/jobs`, as its JSON manifest.
+fn job_manifest(temp: &Path) -> serde_json::Value {
+    let path = fs::read_dir(temp.join("jobs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.ends_with(".chorus.json") && name != "registry.chorus.json"
+        })
+        .expect("no job manifest");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// Pauses or cancels the job, then checks that the download exits within 5 s.
+fn stop_download(mut child: Child, temp: &Path, command: &str) {
+    let id = job_manifest(temp)["id"].as_str().unwrap().to_owned();
+    let started = Instant::now();
+    let mut control = Command::new(chorus_bin());
+    control.arg("--job-dir").arg(temp.join("jobs"));
+    control.args([command, &id]);
+    if command == "--cancel-job" {
+        control.arg("--remove-partial");
+    }
+    assert!(control.stdout(Stdio::null()).status().unwrap().success());
+
+    let exit = loop {
+        if let Some(exit) = child.try_wait().unwrap() {
+            break exit;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the download ignored {command} for 20 s");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let elapsed = started.elapsed();
+    let log = fs::read_to_string(temp.join("log")).unwrap();
+    eprintln!("{command}: the download stopped after {elapsed:?}");
+
+    assert!(elapsed <= Duration::from_secs(5), "took {elapsed:?}: {log}");
+    assert_eq!(exit.code(), Some(1), "{log}");
+    let state = if command == "--pause-job" {
+        "Paused"
+    } else {
+        "Cancelled"
+    };
+    assert_eq!(job_manifest(temp)["state"], state, "{log}");
+    assert!(!log.contains("failed after"), "counted as a failure: {log}");
+}
+
+#[test]
+fn pause_stops_a_slow_download_without_ranges() {
+    let server = HangServer::spawn(Hang::Slow);
+    let temp = temp_dir("pause-slow");
+    let child = start_download(&temp, &server, &[]);
+    server.wait_for_hanging_requests(1);
+
+    stop_download(child, &temp, "--pause-job");
+
+    let log = fs::read_to_string(temp.join("log")).unwrap();
+    assert!(!log.contains("Retrying"), "{log}");
+    assert!(with_suffix(&temp.join("download.bin"), ".part").exists());
+    let _ = fs::remove_dir_all(temp);
+}
+
+#[test]
+fn cancel_stops_a_slow_download_without_ranges() {
+    let server = HangServer::spawn(Hang::Slow);
+    let temp = temp_dir("cancel-slow");
+    let output = temp.join("download.bin");
+    let child = start_download(&temp, &server, &["--remove-partial"]);
+    server.wait_for_hanging_requests(1);
+    assert!(with_suffix(&output, ".part").exists());
+    assert!(with_suffix(&output, ".part.meta").exists());
+
+    stop_download(child, &temp, "--cancel-job");
+
+    for suffix in [".part", ".part.meta", ".part.ranges", ".part.ranges.tmp"] {
+        assert!(!with_suffix(&output, suffix).exists(), "{suffix} is left");
+    }
+    let _ = fs::remove_dir_all(temp);
+}
+
+#[test]
+fn pause_stops_a_silent_connection() {
+    let server = HangServer::spawn(Hang::Silent);
+    let temp = temp_dir("pause-silent");
+    let child = start_download(&temp, &server, &[]);
+    server.wait_for_hanging_requests(1);
+
+    stop_download(child, &temp, "--pause-job");
+
+    let log = fs::read_to_string(temp.join("log")).unwrap();
+    assert!(!log.contains("Retrying"), "{log}");
+    let _ = fs::remove_dir_all(temp);
+}
+
+#[test]
+fn pause_stops_the_wait_between_retries() {
+    let server = HangServer::spawn(Hang::Down);
+    let temp = temp_dir("pause-retry");
+    let child = start_download(&temp, &server, &["--retries", "100"]);
+    // After five failed requests the wait between attempts is 2 s.
+    server.wait_for_hanging_requests(5);
+
+    stop_download(child, &temp, "--pause-job");
+
+    let _ = fs::remove_dir_all(temp);
+}
+
+#[test]
+fn pause_stops_a_silent_download_of_unknown_size() {
+    let server = HangServer::spawn(Hang::UnknownSize);
+    let temp = temp_dir("pause-unknown-size");
+    let child = start_download(&temp, &server, &[]);
+    server.wait_for_hanging_requests(1);
+
+    stop_download(child, &temp, "--pause-job");
+
+    let _ = fs::remove_dir_all(temp);
+}
+
+#[test]
+fn pause_stops_a_request_that_never_answers() {
+    let server = HangServer::spawn(Hang::NoAnswer);
+    let temp = temp_dir("pause-no-answer");
+    let child = start_download(&temp, &server, &[]);
+    server.wait_for_hanging_requests(1);
+
+    stop_download(child, &temp, "--pause-job");
+
+    let _ = fs::remove_dir_all(temp);
+}
+
+/// Waits until the first half of a ranged download is saved and all four
+/// connections are stuck in the second half.
+fn wait_for_half_a_download(server: &HangServer, temp: &Path) {
+    server.wait_for_hanging_requests(4);
+    let ranges = with_suffix(&temp.join("download.bin"), ".part.ranges");
+    let first_half = format!("0 {}\n", HANG_SIZE / 2 - 1);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while fs::read_to_string(&ranges).unwrap_or_default() != first_half {
+        assert!(Instant::now() < deadline, "the first half was not saved");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn cancel_removes_every_partial_file_of_a_ranged_download() {
+    let server = HangServer::spawn(Hang::SecondHalf);
+    let temp = temp_dir("cancel-ranged");
+    let output = temp.join("download.bin");
+    let args = ["-x", "4", "--piece-size", "65536", "--remove-partial"];
+    let child = start_download(&temp, &server, &args);
+    wait_for_half_a_download(&server, &temp);
+    assert!(with_suffix(&output, ".part").exists());
+    assert!(with_suffix(&output, ".part.meta").exists());
+
+    stop_download(child, &temp, "--cancel-job");
+
+    for suffix in [".part", ".part.meta", ".part.ranges", ".part.ranges.tmp"] {
+        assert!(!with_suffix(&output, suffix).exists(), "{suffix} is left");
+    }
+    let _ = fs::remove_dir_all(temp);
+}
+
+#[test]
+fn a_paused_ranged_download_resumes_to_an_identical_file() {
+    let server = HangServer::spawn(Hang::SecondHalf);
+    let temp = temp_dir("pause-ranged");
+    let output = temp.join("download.bin");
+    let args = ["-x", "4", "--piece-size", "65536"];
+    let child = start_download(&temp, &server, &args);
+    wait_for_half_a_download(&server, &temp);
+
+    stop_download(child, &temp, "--pause-job");
+
+    server.release.store(true, Ordering::SeqCst);
+    let id = job_manifest(&temp)["id"].as_str().unwrap().to_owned();
+    let resumed = Command::new(chorus_bin())
+        .arg("--job-dir")
+        .arg(temp.join("jobs"))
+        .args(args)
+        .args(["--resume-job", &id])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&resumed.stdout);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(stdout.contains("Resuming"), "{stdout}");
+    assert_eq!(
+        sha256_hex(&fs::read(&output).unwrap()),
+        sha256_hex(&hang_data())
+    );
+    assert!(!with_suffix(&output, ".part").exists());
+    assert!(!with_suffix(&output, ".part.meta").exists());
+    assert!(!with_suffix(&output, ".part.ranges").exists());
     let _ = fs::remove_dir_all(temp);
 }
