@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Pausing or cancelling an HTTP(S) download now stops the transfer within about a second. The job state used to be checked only between pieces (every 1 MiB when the size was unknown), so a download from a server without byte ranges, a slow or silent server, or one in a retry wait kept running until the file was complete or the requests timed out.
+- Resuming a job right after pausing it no longer marks the job as failed.
 
 ## [0.4.0] - 2026-11-18
 

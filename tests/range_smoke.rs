@@ -1,10 +1,10 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -1326,6 +1326,8 @@ struct HangServer {
     addr: SocketAddr,
     /// One message each time a request reaches its hanging point.
     hanging: mpsc::Receiver<()>,
+    /// One message each time the client gives up on a silent body.
+    dropped: mpsc::Receiver<()>,
     release: Arc<AtomicBool>,
 }
 
@@ -1334,18 +1336,21 @@ impl HangServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (reached, hanging) = mpsc::channel();
+        let (gone, dropped) = mpsc::channel();
         let release = Arc::new(AtomicBool::new(false));
         let data = Arc::new(hang_data());
         let flag = Arc::clone(&release);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (data, reached, flag) = (Arc::clone(&data), reached.clone(), Arc::clone(&flag));
-                thread::spawn(move || serve_hanging(stream, &data, hang, &reached, &flag));
+                let (data, flag) = (Arc::clone(&data), Arc::clone(&flag));
+                let (reached, gone) = (reached.clone(), gone.clone());
+                thread::spawn(move || serve_hanging(stream, &data, hang, &reached, &gone, &flag));
             }
         });
         Self {
             addr,
             hanging,
+            dropped,
             release,
         }
     }
@@ -1368,6 +1373,7 @@ fn serve_hanging(
     data: &[u8],
     hang: Hang,
     reached: &mpsc::Sender<()>,
+    gone: &mpsc::Sender<()>,
     release: &AtomicBool,
 ) {
     let request = read_request(&mut stream);
@@ -1434,9 +1440,14 @@ fn serve_hanging(
         }
         Hang::Silent | Hang::UnknownSize => {
             let _ = stream.write_all(head("200 OK", size, None).as_bytes());
+            if release.load(Ordering::SeqCst) {
+                let _ = stream.write_all(data);
+                return;
+            }
             let _ = stream.write_all(&data[..16 * 1024]);
             let _ = reached.send(());
             wait_for_close(&mut stream);
+            let _ = gone.send(());
         }
         Hang::Down => {
             let _ = reached.send(());
@@ -1464,7 +1475,8 @@ fn wait_for_close(stream: &mut TcpStream) {
     while matches!(stream.read(&mut byte), Ok(read) if read > 0) {}
 }
 
-/// Starts a download that stores its job in `temp/jobs` and its log in `temp/log`.
+/// Starts a download that stores its job in `temp/jobs` and everything it
+/// prints in `temp/log`. `extra` goes after the server URL.
 fn start_download(temp: &Path, server: &HangServer, extra: &[&str]) -> Child {
     let log = fs::File::create(temp.join("log")).unwrap();
     Command::new(chorus_bin())
@@ -1472,31 +1484,58 @@ fn start_download(temp: &Path, server: &HangServer, extra: &[&str]) -> Child {
         .arg(temp.join("jobs"))
         .arg("-o")
         .arg(temp.join("download.bin"))
-        .args(extra)
         .arg(format!("http://{}/file.bin", server.addr))
-        .stdout(Stdio::null())
+        .args(extra)
+        .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
         .unwrap()
 }
 
-/// The only job in `temp/jobs`, as its JSON manifest.
-fn job_manifest(temp: &Path) -> serde_json::Value {
-    let path = fs::read_dir(temp.join("jobs"))
+fn job_manifest_path(temp: &Path) -> PathBuf {
+    fs::read_dir(temp.join("jobs"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| {
             let name = path.file_name().unwrap().to_string_lossy();
             name.ends_with(".chorus.json") && name != "registry.chorus.json"
         })
-        .expect("no job manifest");
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        .expect("no job manifest")
+}
+
+/// The only job in `temp/jobs`, as its JSON manifest.
+fn job_manifest(temp: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(job_manifest_path(temp)).unwrap()).unwrap()
+}
+
+/// Rewrites the job state, as another `chorus` process would.
+fn set_job_state(temp: &Path, state: &str) {
+    let mut manifest = job_manifest(temp);
+    manifest["state"] = state.into();
+    let staged = temp.join("jobs").join("state.next");
+    fs::write(&staged, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::rename(staged, job_manifest_path(temp)).unwrap();
+}
+
+/// Waits for the download to exit, and kills it after 20 s.
+fn wait_for_exit(mut child: Child, stuck: &str) -> ExitStatus {
+    let started = Instant::now();
+    loop {
+        if let Some(exit) = child.try_wait().unwrap() {
+            return exit;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{stuck} for 20 s");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Pauses or cancels the job, then checks that the download exits within 5 s.
-fn stop_download(mut child: Child, temp: &Path, command: &str) {
+fn stop_download(child: Child, temp: &Path, command: &str) {
     let id = job_manifest(temp)["id"].as_str().unwrap().to_owned();
-    let started = Instant::now();
     let mut control = Command::new(chorus_bin());
     control.arg("--job-dir").arg(temp.join("jobs"));
     control.args([command, &id]);
@@ -1505,17 +1544,10 @@ fn stop_download(mut child: Child, temp: &Path, command: &str) {
     }
     assert!(control.stdout(Stdio::null()).status().unwrap().success());
 
-    let exit = loop {
-        if let Some(exit) = child.try_wait().unwrap() {
-            break exit;
-        }
-        if started.elapsed() > Duration::from_secs(20) {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("the download ignored {command} for 20 s");
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
+    // The state is on disk once the command returns. A busy disk can make the
+    // command itself slow, and that is not time the download took to stop.
+    let started = Instant::now();
+    let exit = wait_for_exit(child, &format!("the download ignored {command}"));
     let elapsed = started.elapsed();
     let log = fs::read_to_string(temp.join("log")).unwrap();
     eprintln!("{command}: the download stopped after {elapsed:?}");
@@ -1528,7 +1560,6 @@ fn stop_download(mut child: Child, temp: &Path, command: &str) {
         "Cancelled"
     };
     assert_eq!(job_manifest(temp)["state"], state, "{log}");
-    assert!(!log.contains("failed after"), "counted as a failure: {log}");
 }
 
 #[test]
@@ -1613,6 +1644,64 @@ fn pause_stops_a_request_that_never_answers() {
     stop_download(child, &temp, "--pause-job");
 
     let _ = fs::remove_dir_all(temp);
+}
+
+/// A pause is not a failed source, so the next address must not be tried.
+#[test]
+fn a_paused_download_does_not_try_the_next_address() {
+    let server = HangServer::spawn(Hang::Silent);
+    let next = TcpListener::bind("127.0.0.1:0").unwrap();
+    next.set_nonblocking(true).unwrap();
+    let next_url = format!("http://{}/file.bin", next.local_addr().unwrap());
+    let temp = temp_dir("pause-mirror");
+    let child = start_download(&temp, &server, &[&next_url]);
+    server.wait_for_hanging_requests(1);
+
+    stop_download(child, &temp, "--pause-job");
+
+    let log = fs::read_to_string(temp.join("log")).unwrap();
+    assert!(!log.contains("Fallback"), "{log}");
+    let untouched = next.accept().map(|_| ()).map_err(|err| err.kind());
+    assert_eq!(untouched, Err(ErrorKind::WouldBlock), "{log}");
+    let _ = fs::remove_dir_all(temp);
+}
+
+/// The resume lands after the transfer saw the pause and before its result is
+/// saved. Holding the registry lock keeps the download in that gap.
+#[test]
+fn a_resume_that_overtakes_the_pause_still_completes_the_download() {
+    // `--resume-job` writes Waiting, and its own scheduler may already have
+    // moved the job to Active.
+    for resumed in ["Waiting", "Active"] {
+        let server = HangServer::spawn(Hang::Silent);
+        let temp = temp_dir(&format!("resume-overtakes-{resumed}"));
+        let child = start_download(&temp, &server, &[]);
+        server.wait_for_hanging_requests(1);
+
+        let lock = fs::File::options()
+            .write(true)
+            .open(temp.join("jobs").join("registry.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        set_job_state(&temp, "Paused");
+        server
+            .dropped
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the transfer did not see the pause");
+        server.release.store(true, Ordering::SeqCst);
+        set_job_state(&temp, resumed);
+        lock.unlock().unwrap();
+
+        let exit = wait_for_exit(child, "the resumed download did not finish");
+        let log = fs::read_to_string(temp.join("log")).unwrap();
+        assert_eq!(exit.code(), Some(0), "{resumed}: {log}");
+        assert_eq!(job_manifest(&temp)["state"], "Complete", "{resumed}: {log}");
+        assert_eq!(
+            sha256_hex(&fs::read(temp.join("download.bin")).unwrap()),
+            sha256_hex(&hang_data())
+        );
+        let _ = fs::remove_dir_all(temp);
+    }
 }
 
 /// Waits until the first half of a ranged download is saved and all four

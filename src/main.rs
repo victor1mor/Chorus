@@ -394,6 +394,11 @@ async fn run() -> Result<()> {
                         {
                             return Ok(None);
                         }
+                        // Resumed while the paused transfer was still ending: the job
+                        // stays as it is and the loop schedules it again.
+                        if resumed_after_pause(&result, &old_state) {
+                            return Ok(None);
+                        }
                         if let Err(err) = job.transition_to(next_state.clone()) {
                             had_failures = true;
                             saida::erro(format!("Could not transition job {job_id}: {err}"));
@@ -716,6 +721,16 @@ async fn baixar_em_fluxo(
         verify_sha256_or_forget_resume(&part_path, &ranges_path, expected)?;
     }
     replace_file(&part_path, output_path)
+}
+
+/// A transfer that stopped for a pause is not a failure when the job has been
+/// resumed before its result is handled.
+fn resumed_after_pause(
+    result: &Result<(), (ErrorCategory, anyhow::Error)>,
+    state: &JobState,
+) -> bool {
+    matches!(result, Err((_, err)) if err.to_string().contains("Job was paused"))
+        && matches!(state, JobState::Waiting | JobState::Active)
 }
 
 fn categorize_error(err: &anyhow::Error) -> ErrorCategory {
@@ -1065,11 +1080,26 @@ mod tests {
     use super::{
         default_filename, ensure_output_allowed, load_ranges, normalize_connections,
         normalize_piece_size, normalize_sha256, output_path, path_with_suffix, prepare_resume,
-        range_validator, read_file, replace_file, sha256_file, timeout_duration, verify_sha256,
-        verify_sha256_or_forget_resume, write_file,
+        range_validator, read_file, replace_file, resumed_after_pause, sha256_file,
+        timeout_duration, verify_sha256, verify_sha256_or_forget_resume, write_file,
     };
     use crate::http::Metadata;
+    use crate::job::{ErrorCategory, JobState};
+    use anyhow::anyhow;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_resumed_job_is_not_failed_by_the_pause_it_left_behind() {
+        let paused = Err((ErrorCategory::Internal, anyhow!("Job was paused")));
+        assert!(resumed_after_pause(&paused, &JobState::Waiting));
+        assert!(resumed_after_pause(&paused, &JobState::Active));
+        assert!(!resumed_after_pause(&paused, &JobState::Paused));
+        assert!(!resumed_after_pause(&paused, &JobState::Cancelled));
+
+        let lost = Err((ErrorCategory::Network, anyhow!("network error")));
+        assert!(!resumed_after_pause(&lost, &JobState::Waiting));
+        assert!(!resumed_after_pause(&Ok(()), &JobState::Waiting));
+    }
 
     #[test]
     fn normalizes_connection_count() {
